@@ -190,6 +190,55 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       }
     });
 
+    // Capture messages SENT from the linked phone / other devices (fromMe), so a
+    // reply the operator makes outside the API still reaches the system
+    // (multi-device sync). Incoming (fromMe=false) is already handled by the
+    // 'message' listener above; here we only forward our own outgoing, keyed to
+    // the RECIPIENT chat (msg.to). Self-sends made through this API also fire
+    // here — the consumer dedupes by message id.
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises
+    this.client.on('message_create', async msg => {
+      try {
+        if (!msg.fromMe) {
+          return;
+        }
+        const chatId = msg.to || msg.from;
+        if (!chatId || chatId.endsWith('@broadcast')) {
+          return; // status / broadcast — not a 1-1 conversation
+        }
+        const selfMessage: IncomingMessage = {
+          id: msg.id._serialized,
+          from: msg.from,
+          to: msg.to,
+          chatId,
+          body: msg.body,
+          type: msg.type,
+          timestamp: msg.timestamp,
+          fromMe: true,
+          isGroup: chatId.endsWith('@g.us'),
+        };
+
+        if (msg.hasMedia) {
+          try {
+            const media = await msg.downloadMedia();
+            if (media) {
+              selfMessage.media = {
+                mimetype: media.mimetype,
+                filename: media.filename || undefined,
+                data: media.data,
+              };
+            }
+          } catch (error) {
+            this.logger.error('Error downloading media (self message)', String(error));
+          }
+        }
+
+        this.callbacks.onMessage?.(selfMessage);
+      } catch (error) {
+        this.logger.error('Error processing self message', String(error));
+      }
+    });
+
     this.client.on('message_ack', (msg, ack) => {
       this.callbacks.onMessageAck?.(msg.id._serialized, ack);
     });

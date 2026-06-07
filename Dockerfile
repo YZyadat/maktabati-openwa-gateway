@@ -28,9 +28,12 @@ RUN npm run build
 # ===== Stage 2: Production =====
 FROM node:22-slim AS production
 
-# Install Chrome/Chromium and required dependencies
+# Install Chrome/Chromium and required dependencies.
+# ffmpeg is required by whatsapp-web.js to transcode recorded audio
+# (browser webm/opus) to OGG/Opus so it can be sent as a real voice note.
 RUN apt-get update && apt-get install -y \
     chromium \
+    ffmpeg \
     fonts-liberation \
     libappindicator3-1 \
     libasound2 \

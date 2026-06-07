@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { spawn } from 'child_process';
 import { Client, LocalAuth, MessageMedia } from 'whatsapp-web.js';
 import * as qrcode from 'qrcode';
 import * as path from 'path';
@@ -336,14 +337,77 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   }
 
   async sendAudioMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
-    return this.sendMediaMessage(chatId, media);
+    // WhatsApp voice notes must be OGG/Opus. Browsers (Chrome) record
+    // audio/webm;codecs=opus, which whatsapp-web.js / WhatsApp Web rejects
+    // (sendMessage throws). Transcode anything that isn't already OGG to
+    // OGG/Opus with ffmpeg, then send as a real voice note (PTT).
+    const out: MediaInput = { ...media };
+    const mt = (media.mimetype || '').toLowerCase();
+    const isBase64 =
+      typeof media.data === 'string' && !media.data.startsWith('http://') && !media.data.startsWith('https://');
+    if (isBase64 && !mt.includes('ogg')) {
+      try {
+        out.data = await this.transcodeToOggOpus(media.data as string);
+        out.mimetype = 'audio/ogg; codecs=opus';
+        if (out.filename) out.filename = out.filename.replace(/\.[^.]+$/, '') + '.ogg';
+      } catch (err) {
+        this.logger.error('Audio transcode failed', String(err));
+        // fall back to the original payload below
+      }
+    }
+    return this.sendMediaMessage(chatId, out, { sendAudioAsVoice: true });
+  }
+
+  /** Transcode a base64 audio blob to base64 OGG/Opus via ffmpeg (stdin→stdout). */
+  private transcodeToOggOpus(base64Data: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const input = Buffer.from(base64Data, 'base64');
+      const ff = spawn('ffmpeg', [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        'pipe:0',
+        '-vn',
+        '-c:a',
+        'libopus',
+        '-b:a',
+        '32k',
+        '-ar',
+        '48000',
+        '-ac',
+        '1',
+        '-f',
+        'ogg',
+        'pipe:1',
+      ]);
+      const out: Buffer[] = [];
+      const errs: Buffer[] = [];
+      ff.stdout.on('data', (d: Buffer) => out.push(d));
+      ff.stderr.on('data', (d: Buffer) => errs.push(d));
+      ff.on('error', reject);
+      ff.on('close', code => {
+        if (code === 0 && out.length) {
+          resolve(Buffer.concat(out).toString('base64'));
+        } else {
+          reject(new Error(Buffer.concat(errs).toString() || `ffmpeg exited ${code}`));
+        }
+      });
+      ff.stdin.on('error', () => {});
+      ff.stdin.write(input);
+      ff.stdin.end();
+    });
   }
 
   async sendDocumentMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     return this.sendMediaMessage(chatId, media);
   }
 
-  private async sendMediaMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
+  private async sendMediaMessage(
+    chatId: string,
+    media: MediaInput,
+    extraOptions: Record<string, unknown> = {},
+  ): Promise<MessageResult> {
     this.ensureReady();
 
     let messageMedia: MessageMedia;
@@ -363,6 +427,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
 
     const msg = await this.client!.sendMessage(chatId, messageMedia, {
       caption: media.caption,
+      ...extraOptions,
     });
 
     return {
